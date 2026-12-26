@@ -2,7 +2,9 @@ package dev.freenavi.nav
 
 import android.annotation.SuppressLint
 import android.app.Application
+import android.content.Context
 import android.os.Looper
+import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.android.gms.location.*
@@ -11,6 +13,9 @@ import dev.freenavi.data.OverpassPoiService
 import dev.freenavi.data.RoutingService
 import dev.freenavi.data.SearchPlaceResult
 import dev.freenavi.shared.*
+import dev.freenavi.sync.BluetoothWatchDetector
+import dev.freenavi.sync.ExternalNavListenerService
+import dev.freenavi.sync.PairedWatchDevice
 import dev.freenavi.sync.WatchSyncManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -22,13 +27,25 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
+
+enum class MapTileStyle(val label: String) {
+    DARK_MATTER("Dark"),
+    VOYAGER_DAY("Light"),
+    OSM_STANDARD("OSM"),
+}
 
 data class MainUiState(
-    val userLocation: LatLng = LatLng(-6.2088, 106.8456), // Default Jakarta; updated by GPS
+    val userLocation: LatLng = LatLng(-6.2088, 106.8456),
+    val currentAddress: String = "Locating current address...",
+    val userBearing: Float = 0f,
     val currentSpeedKmh: Int = 0,
     val speedLimitKmh: Int? = 60,
-    val isNightMode: Boolean = false,
+    val mapStyle: MapTileStyle = MapTileStyle.DARK_MATTER,
+    val isHeadingUp3D: Boolean = false,
     val isVoiceMuted: Boolean = false,
     val travelMode: TravelMode = TravelMode.MOTORBIKE,
     val searchQuery: String = "",
@@ -46,6 +63,12 @@ data class MainUiState(
     val watchPacket: WatchNavPacket = WatchNavPacket(),
     val watchConfig: WatchDisplayConfig = WatchDisplayConfig(),
     val enableWatchNotificationBridge: Boolean = true,
+    val pairedWatches: List<PairedWatchDevice> = emptyList(),
+    val selectedWatch: PairedWatchDevice? = null,
+    val isBatteryOptimizationIgnored: Boolean = false,
+    val isNotificationListenerGranted: Boolean = false,
+    val callerNamesEnabled: Boolean = false,
+    val externalNavBridgeEnabled: Boolean = false,
     val statusMessage: String? = null,
 )
 
@@ -54,6 +77,7 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
     private val poiService = OverpassPoiService()
     private val incidentRepo = IncidentRepository(app)
     private val watchSync = WatchSyncManager(app)
+    private val btDetector = BluetoothWatchDetector(app)
     private val voice = VoiceGuidanceManager(app)
     private val fusedLocation = LocationServices.getFusedLocationProviderClient(app)
 
@@ -62,6 +86,7 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
 
     private var simJob: Job? = null
     private var lastRerouteTimeMs = 0L
+    private var lastReverseGeocodeLoc: LatLng? = null
     private var locationCallback: LocationCallback? = null
 
     init {
@@ -70,6 +95,69 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(incidents = list) }
             }
         }
+        refreshDeviceStatus()
+        refreshAddress(_ui.value.userLocation)
+    }
+
+    fun refreshDeviceStatus() {
+        val app: Context = getApplication()
+        val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryIgnored = pm?.isIgnoringBatteryOptimizations(app.packageName) == true
+        val notifAccess = ExternalNavListenerService.isNotificationAccessGranted(app)
+        val devices = btDetector.getPairedDevices()
+
+        _ui.update { state ->
+            val currentSelected = state.selectedWatch?.let { sel ->
+                devices.firstOrNull { it.address == sel.address }
+            } ?: devices.firstOrNull { it.isLikelyWatch } ?: devices.firstOrNull()
+
+            state.copy(
+                pairedWatches = devices,
+                selectedWatch = currentSelected,
+                isBatteryOptimizationIgnored = batteryIgnored,
+                isNotificationListenerGranted = notifAccess,
+            )
+        }
+    }
+
+    fun selectWatch(device: PairedWatchDevice) {
+        _ui.update { it.copy(selectedWatch = device, statusMessage = "Selected ${device.name}") }
+    }
+
+    fun sendTestConnection() {
+        val state = _ui.value
+        watchSync.sendTestConnection(state.selectedWatch?.name, state.watchConfig)
+        _ui.update {
+            it.copy(
+                statusMessage = "Test turn sent to ${state.selectedWatch?.name ?: "watch"}!"
+            )
+        }
+    }
+
+    fun toggleCallerNames() {
+        val next = !_ui.value.callerNamesEnabled
+        ExternalNavListenerService.callerNamesEnabled = next
+        _ui.update { it.copy(callerNamesEnabled = next) }
+    }
+
+    fun toggleExternalNavBridge() {
+        val next = !_ui.value.externalNavBridgeEnabled
+        ExternalNavListenerService.externalNavBridgeEnabled = next
+        _ui.update { it.copy(externalNavBridgeEnabled = next) }
+    }
+
+    fun cycleMapStyle() {
+        val styles = MapTileStyle.entries
+        val nextIdx = (styles.indexOf(_ui.value.mapStyle) + 1) % styles.size
+        _ui.update { it.copy(mapStyle = styles[nextIdx]) }
+    }
+
+    fun setMapStyle(style: MapTileStyle) {
+        _ui.update { it.copy(mapStyle = style) }
+    }
+
+    fun toggleHeadingUp3D() {
+        _ui.update { it.copy(isHeadingUp3D = !it.isHeadingUp3D) }
     }
 
     @SuppressLint("MissingPermission")
@@ -85,7 +173,8 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
                 val loc = result.lastLocation ?: return
                 val pos = LatLng(loc.latitude, loc.longitude)
                 val speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt() else 0
-                onPositionUpdated(pos, speedKmh)
+                val bearing = if (loc.hasBearing()) loc.bearing else _ui.value.userBearing
+                onPositionUpdated(pos, speedKmh, bearing)
             }
         }
         locationCallback = cb
@@ -94,15 +183,23 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun refreshAddress(pos: LatLng) {
+        val prev = lastReverseGeocodeLoc
+        if (prev != null && GeoMath.distanceMeters(prev, pos) < 80.0) return
+        lastReverseGeocodeLoc = pos
+        viewModelScope.launch {
+            val addr = routingService.reverseGeocode(pos)
+            if (!addr.isNullOrBlank()) {
+                _ui.update { it.copy(currentAddress = addr) }
+            }
+        }
+    }
+
     fun setTravelMode(mode: TravelMode) {
         _ui.update { it.copy(travelMode = mode) }
         if (_ui.value.waypoints.isNotEmpty()) {
             recalculateRoute()
         }
-    }
-
-    fun toggleNightMode() {
-        _ui.update { it.copy(isNightMode = !it.isNightMode) }
     }
 
     fun toggleVoiceMute() {
@@ -161,6 +258,15 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun clearLocalData() {
+        incidentRepo.clearExpired(0L)
+        _ui.update { it.copy(statusMessage = "Local incident data cleared") }
+    }
+
+    fun dismissStatusMessage() {
+        _ui.update { it.copy(statusMessage = null) }
+    }
+
     fun recalculateRoute() {
         val state = _ui.value
         if (state.waypoints.isEmpty()) return
@@ -180,7 +286,6 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
                     statusMessage = null,
                 )
             }
-            // Fetch speed cameras near the route start/midpoint
             val cameras = poiService.findNearby(state.userLocation, PoiCategory.SPEED_CAMERA, 8000)
             _ui.update { it.copy(speedCameras = cameras) }
         }
@@ -223,8 +328,11 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
             val stepCount = maxOf(1, pts.size / 40)
             var idx = 0
             while (idx < pts.size && _ui.value.isSimulating) {
+                val curr = pts[idx]
+                val next = pts[(idx + stepCount).coerceAtMost(pts.lastIndex)]
+                val bearing = computeBearing(curr, next)
                 val simSpeed = if (idx % 12 in 8..10) 72 else 48
-                onPositionUpdated(pts[idx], simSpeed)
+                onPositionUpdated(curr, simSpeed, bearing)
                 idx += stepCount
                 delay(1200L)
             }
@@ -236,15 +344,30 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun onPositionUpdated(pos: LatLng, speedKmh: Int) {
+    private fun computeBearing(from: LatLng, to: LatLng): Float {
+        val lat1 = Math.toRadians(from.lat)
+        val lat2 = Math.toRadians(to.lat)
+        val dLon = Math.toRadians(to.lon - from.lon)
+        val y = sin(dLon) * cos(lat2)
+        val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        return ((Math.toDegrees(atan2(y, x)) + 360.0) % 360.0).toFloat()
+    }
+
+    private fun onPositionUpdated(pos: LatLng, speedKmh: Int, bearing: Float) {
         val state = _ui.value
         val route = state.activeRoute
 
-        _ui.update { it.copy(userLocation = pos, currentSpeedKmh = speedKmh) }
+        _ui.update {
+            it.copy(
+                userLocation = pos,
+                currentSpeedKmh = speedKmh,
+                userBearing = bearing,
+            )
+        }
+        refreshAddress(pos)
 
         if (!state.isNavigating || route == null || route.steps.isEmpty()) return
 
-        // Off-route detection (> 50m from route polyline)
         if (!state.isSimulating) {
             val offRouteDist = GeoMath.distanceToPolylineMeters(pos, route.points)
             val now = System.currentTimeMillis()
@@ -256,7 +379,6 @@ class NavigationViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // Advance step if within 30m of the next step's maneuver point
         var stepIdx = state.currentStepIndex.coerceIn(0, route.steps.lastIndex)
         if (stepIdx < route.steps.lastIndex) {
             val nextStep = route.steps[stepIdx + 1]

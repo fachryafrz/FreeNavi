@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -40,7 +41,7 @@ class RoutingService(
             val url = "https://nominatim.openstreetmap.org/search?q=$encoded&format=json&limit=$limit"
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "FreeNavi/1.0 (Open Source Watch Navigation)")
+                .header("User-Agent", "FreeNavi/2.0 (Open Source Watch Navigation)")
                 .build()
 
             runCatching {
@@ -60,6 +61,31 @@ class RoutingService(
         }
 
     /**
+     * Free reverse geocoding via OpenStreetMap Nominatim for displaying current street/district address.
+     */
+    suspend fun reverseGeocode(location: LatLng): String? = withContext(Dispatchers.IO) {
+        val url = "https://nominatim.openstreetmap.org/reverse?lat=${location.lat}&lon=${location.lon}&format=json&zoom=18"
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "FreeNavi/2.0 (Open Source Watch Navigation)")
+            .build()
+
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                parseReverseGeocodeResponse(body)
+            }
+        }.getOrNull()
+    }
+
+    fun parseReverseGeocodeResponse(body: String): String? {
+        if (body.isBlank()) return null
+        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+        return obj["display_name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    }
+
+    /**
      * Free turn-by-turn routing via OSRM public server (supports multi-stop waypoints + maxspeed).
      */
     suspend fun calculateRoute(
@@ -73,7 +99,7 @@ class RoutingService(
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "FreeNavi/1.0 (Open Source Watch Navigation)")
+            .header("User-Agent", "FreeNavi/2.0 (Open Source Watch Navigation)")
             .build()
 
         runCatching {

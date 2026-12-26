@@ -9,6 +9,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import com.google.android.gms.wearable.Wearable
+import dev.freenavi.shared.ManeuverType
 import dev.freenavi.shared.WatchDisplayConfig
 import dev.freenavi.shared.WatchNavPacket
 import dev.freenavi.shared.WatchSyncProtocol
@@ -18,9 +19,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
- * Syncs live turn-by-turn directions to smartwatches via:
+ * Syncs live turn-by-turn directions, test pings, and caller alerts to smartwatches via:
  * 1. Wear OS MessageClient (for the FreeNavi Wear OS companion app)
- * 2. Universal Watch Notification Bridge (mirrors turns to Huawei, Amazfit/Zepp, Xiaomi/Mi Fitness, Garmin)
+ * 2. Universal Watch Notification Bridge (mirrors turns to Huawei Health, Amazfit/Zepp, Xiaomi/Mi Fitness, Garmin)
  */
 class WatchSyncManager(private val context: Context) {
     private val scope = CoroutineScope(Dispatchers.IO)
@@ -30,6 +31,8 @@ class WatchSyncManager(private val context: Context) {
     companion object {
         const val CHANNEL_WATCH_BRIDGE = "freenavi_watch_bridge"
         const val NOTIF_WATCH_BRIDGE_ID = 2002
+        const val NOTIF_CALLER_BRIDGE_ID = 2003
+        const val NOTIF_TEST_PING_ID = 2004
     }
 
     init {
@@ -55,10 +58,8 @@ class WatchSyncManager(private val context: Context) {
         enableNotificationBridge: Boolean,
         vibrateOnPhone: Boolean = false,
     ) {
-        // 1. Send to Wear OS companion app
         sendToWearOs(WatchSyncProtocol.WEAR_PATH_NAV_UPDATE, WatchSyncProtocol.encodePacket(packet))
 
-        // 2. Mirror to Huawei / Amazfit / Xiaomi / Garmin via Notification Bridge
         if (enableNotificationBridge && packet.isNavigating) {
             postWatchBridgeNotification(packet, config)
         } else if (!packet.isNavigating) {
@@ -68,6 +69,59 @@ class WatchSyncManager(private val context: Context) {
         if (vibrateOnPhone) {
             triggerVibration(config.vibrationStyle)
         }
+    }
+
+    fun sendTestConnection(watchName: String?, config: WatchDisplayConfig) {
+        val target = watchName?.takeIf { it.isNotBlank() } ?: "Smartwatch"
+        val testPacket = WatchNavPacket(
+            isNavigating = true,
+            maneuver = ManeuverType.RIGHT,
+            arrow = ManeuverType.RIGHT.arrow,
+            distanceToTurnMeters = 150,
+            streetName = "Test Connection • $target",
+            nextInstruction = "FreeNavi watch bridge is ready",
+            etaText = "14:30",
+            remainingDistanceMeters = 1200,
+            currentSpeedKmh = 45,
+            speedLimitKmh = 60,
+        )
+        sendToWearOs(WatchSyncProtocol.WEAR_PATH_NAV_UPDATE, WatchSyncProtocol.encodePacket(testPacket))
+
+        val notif = NotificationCompat.Builder(context, CHANNEL_WATCH_BRIDGE)
+            .setSmallIcon(android.R.drawable.ic_menu_directions)
+            .setContentTitle("↱ 150 m • FreeNavi Test")
+            .setContentText("Connected to $target — turn guidance is ready!")
+            .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+
+        notificationManager.notify(NOTIF_TEST_PING_ID, notif)
+        triggerVibration(config.vibrationStyle)
+    }
+
+    fun forwardCallerName(appLabel: String, callerName: String) {
+        val notif = NotificationCompat.Builder(context, CHANNEL_WATCH_BRIDGE)
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setContentTitle("📞 $callerName")
+            .setContentText("Incoming $appLabel call")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+        notificationManager.notify(NOTIF_CALLER_BRIDGE_ID, notif)
+    }
+
+    fun forwardExternalNavigation(sourceApp: String, title: String, text: String) {
+        val notif = NotificationCompat.Builder(context, CHANNEL_WATCH_BRIDGE)
+            .setSmallIcon(android.R.drawable.ic_menu_directions)
+            .setContentTitle("🧭 $title")
+            .setContentText(if (text.isNotBlank()) "$text • via $sourceApp" else "via $sourceApp")
+            .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOngoing(false)
+            .build()
+        notificationManager.notify(NOTIF_WATCH_BRIDGE_ID, notif)
     }
 
     fun syncConfig(config: WatchDisplayConfig) {
